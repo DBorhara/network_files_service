@@ -1,15 +1,19 @@
-#include <string.h>
 #define _POSIX_C_SOURCE 200809L
 
 #include "nfsd.h"
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h> //getaddrinfo(), struct addrinfo
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h> // socket(), bind()
 #include <unistd.h>     // close()
 
+static int parse_number_field(const char *msg, size_t available,
+                              size_t *position, size_t *number);
 // argc - 3
 // argv[0] - "./nfsd" , argv[1] - port # "15000" , arg[2] - directory "files",
 // argv[3] - NULL
@@ -130,19 +134,92 @@ int main(int argc, char *argv[]) {
   return EXIT_SUCCESS;
 }
 
+static int parse_number_field(const char *msg, size_t available,
+                              size_t *position, size_t *number) {
+  const char *start = msg + *position;
+
+  const char *end = memchr(start, '|', available - *position);
+
+  if (end == NULL) {
+    return 0;
+  }
+  if (end == start) {
+    return -1;
+  }
+  size_t value = 0;
+
+  for (const char *p = start; p < end; p++) {
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+
+    size_t digit = (size_t)(*p - '0');
+    if (value > (SIZE_MAX - digit) / 10) {
+      return -1;
+    }
+    // ASCII Conversion, one at a time
+    value = value * 10 + digit;
+  }
+  *position = (size_t)(end - msg) + 1;
+  *number = value;
+
+  return 1;
+}
+
 // buffer: bytes received, length: number of valid bytes in buffer
 // First iteration is checking "LI|"
 int parse_messages(char *buffer, size_t *length) {
   size_t offset = 0;              // Track position in buffer
   while (*length - offset >= 3) { // check  if enough space in buffer
-    if (memcmp(buffer + offset, "LI|", 3) !=
-        0) { // bytes + offset != bytes of "LI|"
+    const char *msg = buffer + offset;
+    size_t available = *length - offset;
+    size_t position = 3;
+    // TODO: Implment list logic
+    if (memcmp(msg, "LI|", 3) == 0) { // LIST LI |
+      printf("Parsed LIST request\n");
+    } else if (memcmp(msg, "CL|", 3) == 0) { // CLOSE CL |
+      size_t fd;
+
+      int result = parse_number_field(msg, available, &position, &fd);
+
+      if (result == 0) {
+        break;
+      }
+      if (result == -1 || fd > INT_MAX) {
+        fprintf(stderr, "Invalid CLOSE request\n");
+        return -1;
+      }
+      printf("Parse CLOSE request: fd=%zu\n", fd);
+    } else if (memcmp(msg, "RE|", 3) == 0) { // READ RE | fd | byte count
+      size_t fd;
+      size_t count;
+
+      // Parse number for fd
+      int result = parse_number_field(msg, available, &position, &fd);
+      if (result == 0) {
+        break;
+      }
+      if (result == -1 || fd > INT_MAX) {
+        fprintf(stderr, "Invalid READ file descriptor\n");
+        return -1;
+      }
+      // Parse number for byte count
+      result = parse_number_field(msg, available, &position, &count);
+      if (result == 0) {
+        break;
+      }
+      if (result == -1) {
+        fprintf(stderr, "Invalid READ byte length\n");
+        return -1;
+      }
+
+      printf("Parsed READ request: fd=%zu || count=%zu\n", fd, count);
+    } else {
       fprintf(stderr, "Unsupported message type\n");
       return -1;
     }
 
-    printf("Parsed LIST request\n");
-    offset += 3; // Move up to next unread byte after "|"
+    offset += position; // Move up to next unread byte after "|"
   }
   // Use memove to move reamining bytes up in the buffer and preserve those
   // bytes for next read() call
