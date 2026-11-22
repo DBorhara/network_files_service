@@ -212,9 +212,59 @@ int parse_messages(char *buffer, size_t *length) {
         fprintf(stderr, "Invalid READ byte length\n");
         return -1;
       }
-
       printf("Parsed READ request: fd=%zu || count=%zu\n", fd, count);
-    } else {
+
+      // OP | R | 1 | foo |
+      // 01 2 3 4 5 6 789 10
+    } else if (memcmp(msg, "OP|", 3) == 0) {
+      // Make sure mode+delimiter exists
+      if (available < 5) {
+        break;
+      }
+
+      // Check for valid mode + delimiter
+      char mode = msg[3];
+      char mode_delimiter = msg[4];
+      if ((mode != 'R' && mode != 'W') || mode_delimiter != '|') {
+        fprintf(stderr, "Not a valid OPEN mode\n");
+        return -1;
+      }
+
+      // Parse fd and move past delimite
+      size_t fd;
+      position = 5;
+      int result = parse_number_field(msg, available, &position, &fd);
+      if (result == 0) {
+        break;
+      }
+      if (result == -1 || fd > INT_MAX) {
+        fprintf(stderr, "Invalid OPEN file descriptor\n");
+        return -1;
+      }
+
+      // Get first byte of file_name
+      const char *file_name = msg + position;
+      // Get final delimiter
+      const char *end = memchr(file_name, '|', available - position);
+      if (end == NULL) {
+        break;
+      }
+      // Calulate filename's length
+      size_t file_name_len = (size_t)(end - file_name);
+
+      if (file_name_len == 0 || memchr(file_name, '/', file_name_len) != NULL ||
+          memchr(file_name, '\0', file_name_len) != NULL) {
+        fprintf(stderr, "Not a valid filename\n");
+        return -1;
+      }
+      printf("Parse OPEN: mode=%c fd=%zu file_name-%.*s\n", mode, fd,
+             (int)file_name_len, file_name);
+
+      // Go past final delimiter
+      position = (size_t)(end - msg) + 1;
+    }
+
+    else {
       fprintf(stderr, "Unsupported message type\n");
       return -1;
     }
