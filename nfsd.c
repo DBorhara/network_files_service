@@ -99,39 +99,73 @@ int main(int argc, char *argv[]) {
     close(serv_fd);
     exit(EXIT_FAILURE);
   }
-
+  Client client = {.socket_fd = client_fd, .open_files = NULL};
   printf("Client connected.\n");
-  char buffer[1024]; // Buffer for read/write
-  size_t used = 0;   // stores number of processed bytes from buffer
+  // Buffer for read/write
+  size_t capacity = 1024;
+  size_t used = 0;
+  char *buffer = malloc(capacity);
+  if (buffer == NULL) {
+    perror("malloc");
+    close(client_fd);
+    close(serv_fd);
+    return EXIT_FAILURE;
+  }
+  int status = EXIT_SUCCESS;
+  int reached_eof = 0;
   while (1) {
+    // Grow buffer if full
+    if (used == capacity) {
+      if (capacity > SIZE_MAX / 2) {
+        fprintf(stderr, "Buffer overflow\n");
+        status = EXIT_FAILURE;
+        break;
+      }
+      size_t new_capacity = capacity * 2;
+      char *new_buffer = realloc(buffer, new_capacity);
+      if (new_buffer == NULL) {
+        perror("realloc");
+        status = EXIT_FAILURE;
+        break;
+      }
+      buffer = new_buffer;
+      capacity = new_capacity;
+    }
     // read bytes from client
-    ssize_t bytes_received =
-        read(client_fd, buffer + used, sizeof(buffer) - used);
+    ssize_t bytes_received = read(client_fd, buffer + used, capacity - used);
     if (bytes_received == -1) {
       if (errno == EINTR) {
         continue;
       }
       perror("read");
+      status = EXIT_FAILURE;
       break;
     }
     if (bytes_received == 0) {
       printf("Client disconnected\n");
+      reached_eof = 1;
       break;
     }
 
     // increment how many by number of bytes read
     used += (size_t)bytes_received;
     // Process complete messages and updates used to number of remaning bytes
-    if (parse_messages(buffer, &used) == -1) {
+    if (parse_messages(buffer, &used, &client, directory) == -1) {
+      status = EXIT_FAILURE;
       break;
     }
   }
-  if (used > 0) {
-    fprintf(stderr, "Connection terminated with incomplete data\n");
+  if (reached_eof && used > 0) {
+    fprintf(stderr, "Incomplete messages at end of file\n");
+    status = EXIT_FAILURE;
   }
+  // Clean Up
+  clean_up_files(&client);
+  free(buffer);
   close(client_fd);
   close(serv_fd);
-  return EXIT_SUCCESS;
+
+  return status;
 }
 
 static int parse_number_field(const char *msg, size_t available,
@@ -168,100 +202,170 @@ static int parse_number_field(const char *msg, size_t available,
 
 // buffer: bytes received, length: number of valid bytes in buffer
 // First iteration is checking "LI|"
-int parse_messages(char *buffer, size_t *length) {
-  size_t offset = 0;              // Track position in buffer
-  while (*length - offset >= 3) { // check  if enough space in buffer
+
+int parse_messages(char *buffer, size_t *length, Client *client,
+                   const char *directory) {
+  size_t offset = 0;
+
+  while (*length - offset >= 3) {
     const char *msg = buffer + offset;
     size_t available = *length - offset;
     size_t position = 3;
-    // TODO: Implment list logic
-    if (memcmp(msg, "LI|", 3) == 0) { // LIST LI |
-      printf("Parsed LIST request\n");
-    } else if (memcmp(msg, "CL|", 3) == 0) { // CLOSE CL |
-      size_t fd;
 
-      int result = parse_number_field(msg, available, &position, &fd);
-
-      if (result == 0) {
-        break;
-      }
-      if (result == -1 || fd > INT_MAX) {
-        fprintf(stderr, "Invalid CLOSE request\n");
-        return -1;
-      }
-      printf("Parse CLOSE request: fd=%zu\n", fd);
-    } else if (memcmp(msg, "RE|", 3) == 0) { // READ RE | fd | byte count
-      size_t fd;
-      size_t count;
-
-      // Parse number for fd
-      int result = parse_number_field(msg, available, &position, &fd);
-      if (result == 0) {
-        break;
-      }
-      if (result == -1 || fd > INT_MAX) {
-        fprintf(stderr, "Invalid READ file descriptor\n");
-        return -1;
-      }
-      // Parse number for byte count
-      result = parse_number_field(msg, available, &position, &count);
-      if (result == 0) {
-        break;
-      }
-      if (result == -1) {
-        fprintf(stderr, "Invalid READ byte length\n");
-        return -1;
-      }
-      printf("Parsed READ request: fd=%zu || count=%zu\n", fd, count);
-
-      // OP | R | 1 | foo |
-      // 01 2 3 4 5 6 789 10
-    } else if (memcmp(msg, "OP|", 3) == 0) {
-      // Make sure mode+delimiter exists
+    // OPEN: OP|mode|fd|filename|
+    if (memcmp(msg, "OP|", 3) == 0) {
       if (available < 5) {
         break;
       }
 
-      // Check for valid mode + delimiter
       char mode = msg[3];
-      char mode_delimiter = msg[4];
-      if ((mode != 'R' && mode != 'W') || mode_delimiter != '|') {
-        fprintf(stderr, "Not a valid OPEN mode\n");
+
+      if ((mode != 'R' && mode != 'W') || msg[4] != '|') {
+        fprintf(stderr, "Invalid OPEN mode\n");
         return -1;
       }
 
-      // Parse fd and move past delimite
-      size_t fd;
       position = 5;
+
+      size_t fd;
+
       int result = parse_number_field(msg, available, &position, &fd);
+
       if (result == 0) {
         break;
       }
+
       if (result == -1 || fd > INT_MAX) {
-        fprintf(stderr, "Invalid OPEN file descriptor\n");
+        fprintf(stderr, "Invalid OPEN descriptor\n");
         return -1;
       }
 
-      // Get first byte of file_name
-      const char *file_name = msg + position;
-      // Get final delimiter
-      const char *end = memchr(file_name, '|', available - position);
+      const char *filename = msg + position;
+
+      const char *end = memchr(filename, '|', available - position);
+
       if (end == NULL) {
         break;
       }
-      // Calulate filename's length
-      size_t file_name_len = (size_t)(end - file_name);
 
-      if (file_name_len == 0 || memchr(file_name, '/', file_name_len) != NULL ||
-          memchr(file_name, '\0', file_name_len) != NULL) {
-        fprintf(stderr, "Not a valid filename\n");
+      size_t filename_length = (size_t)(end - filename);
+
+      if (filename_length == 0 ||
+          memchr(filename, '/', filename_length) != NULL ||
+          memchr(filename, '\0', filename_length) != NULL) {
+        fprintf(stderr, "Invalid filename\n");
         return -1;
       }
-      printf("Parse OPEN: mode=%c fd=%zu file_name-%.*s\n", mode, fd,
-             (int)file_name_len, file_name);
 
-      // Go past final delimiter
+      if (file_open(client, directory, mode, (int)fd, filename,
+                    filename_length) == -1) {
+        return -1;
+      }
+
       position = (size_t)(end - msg) + 1;
+    }
+
+    // CLOSE: CL|fd|
+    else if (memcmp(msg, "CL|", 3) == 0) {
+      size_t fd;
+
+      int result = parse_number_field(msg, available, &position, &fd);
+
+      if (result == 0) {
+        break;
+      }
+
+      if (result == -1 || fd > INT_MAX) {
+        fprintf(stderr, "Invalid CLOSE descriptor\n");
+        return -1;
+      }
+
+      if (file_close(client, (int)fd) == -1) {
+        return -1;
+      }
+    }
+
+    // READ: RE|fd|count|
+    else if (memcmp(msg, "RE|", 3) == 0) {
+      size_t fd;
+      size_t count;
+
+      int result = parse_number_field(msg, available, &position, &fd);
+
+      if (result == 0) {
+        break;
+      }
+
+      if (result == -1 || fd > INT_MAX) {
+        fprintf(stderr, "Invalid READ descriptor\n");
+        return -1;
+      }
+
+      result = parse_number_field(msg, available, &position, &count);
+
+      if (result == 0) {
+        break;
+      }
+
+      if (result == -1) {
+        fprintf(stderr, "Invalid READ length\n");
+        return -1;
+      }
+
+      if (file_read(client, (int)fd, count) == -1) {
+        return -1;
+      }
+    }
+
+    // WRITE: WR|fd|length|data|
+    else if (memcmp(msg, "WR|", 3) == 0) {
+      size_t fd;
+      size_t data_length;
+
+      int result = parse_number_field(msg, available, &position, &fd);
+
+      if (result == 0) {
+        break;
+      }
+
+      if (result == -1 || fd > INT_MAX) {
+        fprintf(stderr, "Invalid WRITE descriptor\n");
+        return -1;
+      }
+
+      result = parse_number_field(msg, available, &position, &data_length);
+
+      if (result == 0) {
+        break;
+      }
+
+      if (result == -1) {
+        fprintf(stderr, "Invalid WRITE length\n");
+        return -1;
+      }
+
+      // Wait for data and the final delimiter.
+      if (data_length >= available - position) {
+        break;
+      }
+
+      if (msg[position + data_length] != '|') {
+        fprintf(stderr, "Invalid WRITE terminator\n");
+        return -1;
+      }
+
+      if (file_write(client, (int)fd, msg + position, data_length) == -1) {
+        return -1;
+      }
+
+      position += data_length + 1;
+    }
+
+    // LIST: LI|
+    else if (memcmp(msg, "LI|", 3) == 0) {
+      if (file_list(client, directory) == -1) {
+        return -1;
+      }
     }
 
     else {
@@ -269,11 +373,12 @@ int parse_messages(char *buffer, size_t *length) {
       return -1;
     }
 
-    offset += position; // Move up to next unread byte after "|"
+    offset += position;
   }
-  // Use memove to move reamining bytes up in the buffer and preserve those
-  // bytes for next read() call
+
+  // Preserve incomplete messages.
   memmove(buffer, buffer + offset, *length - offset);
   *length -= offset;
+
   return 0;
 }
